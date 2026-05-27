@@ -19,7 +19,7 @@ def get_client() -> OpenAI:
 
 
 def user_chat(messages: str, model: str = model, **kwargs):
-    prompt = user_msg_prompt.copy() # 深拷贝
+    prompt = user_msg_prompt.copy()
     prompt["content"] = messages
     # 构建prompt并调用OpenAI接口
     return get_client().chat.completions.create(
@@ -35,5 +35,4 @@ def chat_stream(messages: list, model: str = model, **kwargs):
 
 def test_loaded():
     respone = user_chat("hello")
-    
     print(respone.choices[0].message.content)
