@@ -1,38 +1,92 @@
-import dotenv
+from __future__ import annotations
 
-from server.defs import user_msg_prompt
-from openai import OpenAI
+import os
+from typing import Any
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - dependency is declared for runtime
+    def load_dotenv(*_: Any, **__: Any) -> bool:
+        return False
+
+try:
+    from openai import AsyncOpenAI
+except ImportError:  # pragma: no cover - dependency is declared for runtime
+    AsyncOpenAI = None  # type: ignore[assignment]
 
 
-base_url = dotenv.get_key(dotenv.find_dotenv(), "base_url")
-api_key = dotenv.get_key(dotenv.find_dotenv(), "api_key")
-model = dotenv.get_key(dotenv.find_dotenv(), "model")
-_client = None
+DEFAULT_MODEL = "gpt-4o-mini"
+_client: Any | None = None
 
 
-# 创建连接器
-def get_client() -> OpenAI:
+def _env(primary: str, legacy: str | None = None, default: str | None = None) -> str | None:
+    return os.getenv(primary) or (os.getenv(legacy) if legacy else None) or default
+
+
+def load_settings() -> dict[str, str | None]:
+    load_dotenv()
+    return {
+        "api_key": _env("OPENAI_API_KEY", "api_key"),
+        "base_url": _env("OPENAI_BASE_URL", "base_url"),
+        "model": _env("OPENAI_MODEL", "model", DEFAULT_MODEL),
+    }
+
+
+def get_model() -> str:
+    settings = load_settings()
+    return str(settings["model"] or DEFAULT_MODEL)
+
+
+def get_async_client() -> Any:
     global _client
+
+    if AsyncOpenAI is None:
+        raise RuntimeError(
+            "openai is not installed. Install the conda environment before starting the agent."
+        )
+
     if _client is None:
-        _client = OpenAI(base_url=base_url, api_key=api_key)
+        settings = load_settings()
+        api_key = settings["api_key"]
+        base_url = settings["base_url"]
+
+        if not api_key:
+            raise RuntimeError(
+                "Missing OPENAI_API_KEY. Copy .env.example to .env and fill in your key."
+            )
+
+        kwargs: dict[str, str] = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+
+        _client = AsyncOpenAI(**kwargs)
+
     return _client
 
 
-def user_chat(messages: str, model: str = model, **kwargs):
-    prompt = user_msg_prompt.copy()
-    prompt["content"] = messages
-    # 构建prompt并调用OpenAI接口
-    return get_client().chat.completions.create(
-        model=model, messages=[prompt], **kwargs
+async def chat_completion_content(
+    messages: list[dict[str, str]],
+    *,
+    model: str | None = None,
+    temperature: float = 0,
+    timeout: float = 60,
+) -> str:
+    response = await get_async_client().chat.completions.create(
+        model=model or get_model(),
+        messages=messages,
+        temperature=temperature,
+        timeout=timeout,
     )
 
+    content = response.choices[0].message.content
+    if not content:
+        raise ValueError("LLM returned empty content")
 
-def chat_stream(messages: list, model: str = model, **kwargs):
-    return get_client().chat.completions.create(
-        model=model, messages=messages, stream=True, **kwargs
+    return content
+
+
+async def test_loaded() -> str:
+    return await chat_completion_content(
+        [{"role": "user", "content": "Reply with one short hello."}],
+        temperature=0,
     )
-
-
-def test_loaded():
-    respone = user_chat("hello")
-    print(respone.choices[0].message.content)

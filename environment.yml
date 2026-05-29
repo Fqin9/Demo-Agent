@@ -1,0 +1,14 @@
+name: demo-agent
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - setuptools>=68
+  - wheel
+  - fastapi>=0.115
+  - openai>=1.0
+  - python-dotenv>=1.0
+  - uvicorn>=0.30
+  - pip:
+      - pywebview>=5.0

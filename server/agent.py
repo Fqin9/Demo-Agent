@@ -1,81 +1,173 @@
+from __future__ import annotations
+
+import asyncio
 import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
 from typing import Any
 
-from server.defs import build_system_prompt
-from server.openai.connector import get_client, model
+from server.defs import build_observation_message, build_system_prompt
+from server.openai.connector import chat_completion_content
 from server.tools.registry import list_tools, run_tool
 
 
+ChatComplete = Callable[[list[dict[str, str]]], Awaitable[str]]
+
+
+@dataclass(slots=True)
+class AgentStep:
+    index: int
+    tool: str
+    arguments: dict[str, Any]
+    reason: str
+    observation: str
+    raw_response: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class AgentResult:
+    answer: str
+    steps: list[AgentStep]
+    messages: list[dict[str, str]]
+    stopped_by_limit: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "answer": self.answer,
+            "steps": [step.to_dict() for step in self.steps],
+            "messages": self.messages,
+            "stopped_by_limit": self.stopped_by_limit,
+        }
+
+
 class Agent:
-    def __init__(self, max_steps: int = 8):
+    def __init__(
+        self,
+        *,
+        max_steps: int = 8,
+        max_messages: int = 32,
+        temperature: float = 0,
+        chat_complete: ChatComplete | None = None,
+    ) -> None:
         self.max_steps = max_steps
+        self.max_messages = max_messages
+        self.temperature = temperature
+        self._chat_complete = chat_complete
+        self._lock = asyncio.Lock()
+        self.messages: list[dict[str, str]] = [build_system_prompt(list_tools())]
+
+    def reset(self) -> None:
         self.messages = [build_system_prompt(list_tools())]
 
+    def _trim_messages(self) -> None:
+        if len(self.messages) <= self.max_messages:
+            return
+
+        system_prompt = self.messages[0]
+        tail = self.messages[-(self.max_messages - 1) :]
+        self.messages = [system_prompt, *tail]
+
+    def _extract_json_text(self, text: str) -> str:
+        stripped = text.strip()
+
+        code_block = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", stripped, re.DOTALL)
+        if code_block:
+            stripped = code_block.group(1).strip()
+
+        if stripped.startswith("{") and stripped.endswith("}"):
+            return stripped
+
+        start = stripped.find("{")
+        end = stripped.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError(f"LLM did not return valid JSON: {text}")
+
+        return stripped[start : end + 1]
+
     def _parse_json(self, text: str) -> dict[str, Any]:
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            start = text.find("{")
-            end = text.rfind("}")
+        parsed = json.loads(self._extract_json_text(text))
+        if not isinstance(parsed, dict):
+            raise ValueError("LLM JSON response must be an object")
+        return parsed
 
-            if start == -1 or end == -1 or end <= start:
-                raise ValueError(f"LLM did not return valid JSON: {text}")
+    async def _call_llm(self) -> tuple[dict[str, Any], str]:
+        if self._chat_complete is not None:
+            content = await self._chat_complete(list(self.messages))
+        else:
+            content = await chat_completion_content(
+                list(self.messages),
+                temperature=self.temperature,
+            )
 
-            return json.loads(text[start : end + 1])
+        self.messages.append({"role": "assistant", "content": content})
+        self._trim_messages()
+        return self._parse_json(content), content
 
-    def _call_llm(self) -> dict[str, Any]:
-        response = get_client().chat.completions.create(
-            model=model,
-            messages=self.messages,
-            temperature=0,
-        )
+    async def run(self, user_input: str) -> AgentResult:
+        if not isinstance(user_input, str) or not user_input.strip():
+            raise ValueError("user_input must be a non-empty string")
 
-        content = response.choices[0].message.content
+        async with self._lock:
+            self.messages.append({"role": "user", "content": user_input.strip()})
+            self._trim_messages()
+            steps: list[AgentStep] = []
 
-        if not content:
-            raise ValueError("LLM returned empty content")
+            for index in range(1, self.max_steps + 1):
+                result, raw_response = await self._call_llm()
+                result_type = result.get("type")
 
-        self.messages.append(
-            {
-                "role": "assistant",
-                "content": content,
-            }
-        )
+                if result_type == "final":
+                    answer = str(result.get("answer", "")).strip()
+                    return AgentResult(
+                        answer=answer,
+                        steps=steps,
+                        messages=list(self.messages),
+                    )
 
-        return self._parse_json(content)
+                if result_type != "action":
+                    raise ValueError(f"unknown response type: {result_type}")
 
-    def run(self, user_input: str) -> str:
-        self.messages.append(
-            {
-                "role": "user",
-                "content": user_input,
-            }
-        )
+                tool_name = str(result.get("tool") or "").strip()
+                arguments = result.get("arguments", {})
+                reason = str(result.get("reason") or "").strip()
 
-        for _ in range(self.max_steps):
-            result = self._call_llm()
-            result_type = result.get("type")
+                if not tool_name:
+                    observation = "Error: action must include a tool name"
+                else:
+                    observation = await run_tool(tool_name, arguments)
 
-            if result_type == "final":
-                return str(result.get("answer", ""))
+                steps.append(
+                    AgentStep(
+                        index=index,
+                        tool=tool_name,
+                        arguments=arguments if isinstance(arguments, dict) else {},
+                        reason=reason,
+                        observation=observation,
+                        raw_response=raw_response,
+                    )
+                )
 
-            if result_type != "action":
-                return f"Error: unknown response type: {result_type}"
+                self.messages.append(build_observation_message(observation))
+                self._trim_messages()
 
-            tool_name = result.get("tool")
-            arguments = result.get("arguments", {})
-
-            observation = run_tool(tool_name, arguments)
-
+            answer = "任务未在最大步骤数内完成，请缩小问题范围或提高 max_steps。"
             self.messages.append(
                 {
-                    "role": "user",
-                    "content": (
-                        "Observation:\n"
-                        f"{observation}\n\n"
-                        "请根据 observation 继续。如果任务已完成，请输出 final JSON。"
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"type": "final", "answer": answer},
+                        ensure_ascii=False,
                     ),
                 }
             )
-
-        return "Error: reached max steps before finishing the task"
+            self._trim_messages()
+            return AgentResult(
+                answer=answer,
+                steps=steps,
+                messages=list(self.messages),
+                stopped_by_limit=True,
+            )

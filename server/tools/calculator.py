@@ -8,8 +8,9 @@ OPS = {
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
     ast.Div: operator.truediv,
+    ast.Mod: operator.mod,
     ast.Pow: operator.pow,
-    ast.BitXor: operator.xor,
+    ast.UAdd: operator.pos,
     ast.USub: operator.neg,
 }
 FUNCS = {
@@ -29,7 +30,14 @@ CONSTANTS = {
     "e": math.e,
     "tau": math.tau,
 }
+MAX_ABS_VALUE = 10**100
+MAX_POWER_EXPONENT = 100
 
+
+def _ensure_safe_number(value: Any) -> Any:
+    if isinstance(value, (int, float)) and abs(value) > MAX_ABS_VALUE:
+        raise ValueError("calculation result is too large")
+    return value
 
 
 def _eval_node(node: ast.AST) -> Any:
@@ -37,6 +45,8 @@ def _eval_node(node: ast.AST) -> Any:
         return _eval_node(node.body)
 
     if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            raise ValueError("Boolean constants are not supported")
         if isinstance(node.value, (int, float)):
             return node.value
         raise ValueError("Only numeric constants are supported")
@@ -50,13 +60,17 @@ def _eval_node(node: ast.AST) -> Any:
         op_type = type(node.op)
         if op_type not in OPS:
             raise ValueError(f"Unsupported operator: {op_type.__name__}")
-        return OPS[op_type](_eval_node(node.left), _eval_node(node.right))
+        left = _eval_node(node.left)
+        right = _eval_node(node.right)
+        if op_type is ast.Pow and abs(right) > MAX_POWER_EXPONENT:
+            raise ValueError("power exponent is too large")
+        return _ensure_safe_number(OPS[op_type](left, right))
 
     if isinstance(node, ast.UnaryOp):
         op_type = type(node.op)
         if op_type not in OPS:
             raise ValueError(f"Unsupported unary operator: {op_type.__name__}")
-        return OPS[op_type](_eval_node(node.operand))
+        return _ensure_safe_number(OPS[op_type](_eval_node(node.operand)))
 
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name):
@@ -70,7 +84,7 @@ def _eval_node(node: ast.AST) -> Any:
         if node.keywords:
             raise ValueError("Keyword arguments are not supported")
 
-        return FUNCS[func_name](*args)
+        return _ensure_safe_number(FUNCS[func_name](*args))
 
     raise ValueError(f"Unsupported expression: {type(node).__name__}")
 
@@ -79,6 +93,9 @@ def calculate(expression: str) -> str:
     if not isinstance(expression, str) or not expression.strip():
         return "Error: expression must be a non-empty string"
 
+    if len(expression) > 500:
+        return "Error: expression is too long"
+
     try:
         tree = ast.parse(expression, mode="eval")
         result = _eval_node(tree)
@@ -86,4 +103,4 @@ def calculate(expression: str) -> str:
     except ZeroDivisionError:
         return "Error: division by zero"
     except Exception as exc:
-        return f"Error: {exc}" 
+        return f"Error: {exc}"
